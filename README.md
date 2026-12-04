@@ -41,6 +41,7 @@ sequence: [Developer Setup](docs/developer-setup.md#quick-start).
 | [API Reference](docs/api-reference.md) | The operational endpoints — there is no application API |
 | [Developer Setup](docs/developer-setup.md) | Prerequisites, configuration and tuning, project layout, testing, and the invariants to preserve |
 | [Deployment Guide](docs/deployment-guide.md) | Docker and Kubernetes, replica scaling, alerts, troubleshooting |
+| [Known Issues](docs/known-issues.md) | Known limits: a late-arriving event does not change an SLA verdict, alerts are not recalled, and (in the Matcher Service) order violations follow the order events reach CCE |
 
 System-wide context lives in **cce-common-util** and is not restated here:
 

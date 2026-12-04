@@ -6,8 +6,9 @@ fail fast against a `ccedb` the other two services have not yet migrated. Orderi
 
 > **Upgrading to the `MET_CONDITION_REACHED` release: this service goes up before the new Matcher.**
 > The Matcher's `V3` migration admits a third `transition_type` and the Matcher then starts writing it.
-> A Step SLA Service from before this release cannot map that value — its fetch throws on the unknown
-> enum constant, the whole batch rolls back, and every batch holding such a row backs off. So:
+> A Step SLA Service from before this release cannot map that value. Its fetch throws on the unknown
+> enum constant before it has taken any row, so nothing is backed off. Once such a row is due, every
+> cycle fails on the same rows, and all SLA evaluation stops. So:
 >
 > 1. Roll this service to the new version first. It stops sweeping `step_instance` for `MET`, so
 >    on-time completions sit at a null `sla_status` for the length of the gap — nothing is lost.

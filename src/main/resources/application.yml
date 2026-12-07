@@ -1,0 +1,123 @@
+# ==============================================================================
+# CCE Step SLA Service — Application Configuration
+# ==============================================================================
+
+server:
+  port: ${SERVER_PORT:8092}
+
+spring:
+  application:
+    name: cce-step-sla-service
+
+  # --- DataSource ---
+  # Shared ccedb. DB_PORT defaults to the standard 5432; set it to 5433 to reach the instance
+  # deployed by cce-collector-service.
+  datasource:
+    url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:ccedb}
+    username: ${DB_USERNAME:cce_user}
+    password: ${DB_PASSWORD:cce_pass}
+    # One scheduler thread does all the work, one batch at a time (backOff runs after the failed batch
+    # has released its connection), so steady state is a single connection. The other two cover what
+    # can overlap a batch: a Prometheus scrape running the due-transitions gauge query, and the actuator
+    # health check. Raise this only if the service gains another concurrent database user.
+    hikari:
+      maximum-pool-size: ${DB_POOL_SIZE:3}
+      minimum-idle: ${DB_POOL_MIN_IDLE:1}
+      connection-timeout: ${DB_CONNECTION_TIMEOUT:30000}
+      idle-timeout: ${DB_IDLE_TIMEOUT:600000}
+      max-lifetime: ${DB_MAX_LIFETIME:1800000}
+
+  # --- JPA / Hibernate ---
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+    properties:
+      hibernate:
+        # Sends a batch's writes (transition and step UPDATEs, history and deviation INSERTs) as JDBC
+        # batches rather than one round trip each. Same values as the Matcher Service. History ids come
+        # from a sequence in blocks of 50 and deviations are recorded once per batch, which is what keeps
+        # the inserts batchable — see docs/architecture-overview.md §7.
+        jdbc:
+          time_zone: UTC
+          batch_size: 25
+        order_inserts: true
+        order_updates: true
+
+  # --- Flyway ---
+  # This service owns no tables. The Matcher Service's migration creates step_instance,
+  # step_sla_state_transition, deviation and intelligence_event_log; the Protocol Service's creates
+  # protocol_definition, action_definition and trigger_index. Enabling Flyway here would
+  # only add an empty ledger and invite a second service to start writing DDL for tables it does not own.
+  flyway:
+    enabled: false
+
+  # --- Kafka ---
+  # Producer only: the intelligence triggers fired by the deviations this service records. Same producer
+  # settings and serializers as the Matcher Service, which publishes to the same topic, so a trigger reads
+  # the same whichever service raised it. Nothing is consumed.
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    producer:
+      acks: all
+      retries: 3
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+      properties:
+        enable.idempotence: true
+        max.in.flight.requests.per.connection: 5
+        spring.json.add.type.headers: false
+
+# --- SLA sweep ---
+cce:
+  sla:
+    # The evaluator fetches step_sla_state_transition rows with FOR UPDATE SKIP LOCKED, so every replica
+    # can poll concurrently. This interval is the steady-state cost — one empty fetch query per tick; a
+    # backlog is drained within a single cycle rather than one batch per tick. 5s suits development;
+    # the prod profile (application-prod.yml) raises it to 15s.
+    poll-interval-ms: ${CCE_SLA_POLL_INTERVAL_MS:5000}
+    # The fetch locks every step tied to a row in the batch for the whole transaction (see
+    # SlaTransitionFetchRepository), so a larger batch holds step_instance locks longer and blocks
+    # Matcher's writes to those steps for longer. SlaTransitionApplier.MAX_BATCH_SIZE (100) refuses to
+    # start above that — see its Javadoc for the measurements. Do not raise this past 100 without
+    # re-measuring on production-scale hardware.
+    batch-size: ${CCE_SLA_BATCH_SIZE:100}
+    # Recorded in processed_by, so each row says which replica applied it.
+    instance-id: ${CCE_SLA_INSTANCE_ID:${HOSTNAME:local}}
+    # Cap on the exponential retry backoff for a row that keeps failing.
+    max-backoff-seconds: ${CCE_SLA_MAX_BACKOFF_SECONDS:3600}
+  # --- Intelligence on deviation ---
+  # The Matcher Service creates the topic; this service only publishes to it.
+  kafka:
+    topics:
+      intelligence-triggers: cce.intelligence.triggers
+  intelligence:
+    # How long to wait for Kafka to acknowledge an intelligence trigger before recording it unpublished
+    publish-confirm-timeout-ms: ${CCE_PUBLISH_CONFIRM_TIMEOUT_MS:5000}
+  protocol:
+    # Parsed protocol definitions held in memory, to find the intelligence actions under a breached step
+    parsed-cache-size: ${CCE_PARSED_PROTOCOL_CACHE_SIZE:256}
+
+# --- Actuator ---
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+  endpoint:
+    health:
+      show-details: when-authorized
+      probes:
+        enabled: true
+  metrics:
+    tags:
+      application: cce-step-sla-service
+
+# --- Logging ---
+logging:
+  level:
+    root: INFO
+    org.apache.kafka: WARN
+    org.hibernate: WARN
+    org.openphc.cce.sla: INFO
+

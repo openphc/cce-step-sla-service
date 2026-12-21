@@ -15,17 +15,21 @@ import org.openphc.cce.common.enums.DeviationType;
 import org.openphc.cce.common.enums.SlaStatus;
 import org.openphc.cce.common.enums.SlaTransitionType;
 import org.openphc.cce.common.enums.StepStatus;
-import org.openphc.cce.common.repository.StepInstanceRepository;
 import org.openphc.cce.common.deviation.DeviationRecorder;
 import org.openphc.cce.common.deviation.DeviationRecorder.PendingDeviation;
 import org.openphc.cce.common.history.StateTransitionHistoryWriter;
+import jakarta.persistence.EntityManager;
 import org.openphc.cce.sla.domain.repository.SlaTransitionFetchRepository;
+import org.hibernate.Session;
+import org.openphc.cce.sla.domain.repository.StepSlaStatusWriter;
 import org.springframework.data.domain.Limit;
 
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -41,7 +45,9 @@ import static org.mockito.Mockito.*;
 class SlaTransitionApplierTest {
 
     @Mock private SlaTransitionFetchRepository transitionRepository;
-    @Mock private StepInstanceRepository stepInstanceRepository;
+    @Mock private StepSlaStatusWriter stepSlaStatusWriter;
+    @Mock private EntityManager entityManager;
+    @Mock private Session session;
     @Mock private DeviationRecorder deviationRecorder;
     @Mock private StateTransitionHistoryWriter stateTransitionHistoryWriter;
 
@@ -50,9 +56,10 @@ class SlaTransitionApplierTest {
 
     @BeforeEach
     void setUp() {
-        applier = new SlaTransitionApplier(transitionRepository, stepInstanceRepository,
+        applier = new SlaTransitionApplier(transitionRepository, stepSlaStatusWriter, entityManager,
                 deviationRecorder, stateTransitionHistoryWriter,
                 "test-instance", 100, 3600, new SimpleMeterRegistry());
+        lenient().when(entityManager.unwrap(Session.class)).thenReturn(session);
     }
 
     // ── the work never arrived ──
@@ -435,7 +442,7 @@ class SlaTransitionApplierTest {
 
         @Test
         void theConfiguredMaximumIsAccepted() {
-            // The fetch locks every step in the batch for the whole transaction, so 100 is not an
+            // The batch holds its rows for the whole transaction, so 100 is not an
             // arbitrary default — it is measured (see MAX_BATCH_SIZE's Javadoc). The boundary itself
             // must still start up cleanly.
             assertDoesNotThrow(() -> applierWithBatchSize(100));
@@ -451,9 +458,60 @@ class SlaTransitionApplierTest {
         }
 
         private SlaTransitionApplier applierWithBatchSize(int batchSize) {
-            return new SlaTransitionApplier(transitionRepository, stepInstanceRepository,
+            return new SlaTransitionApplier(transitionRepository, stepSlaStatusWriter, entityManager,
                     deviationRecorder, stateTransitionHistoryWriter,
                     "test-instance", batchSize, 3600, new SimpleMeterRegistry());
+        }
+    }
+
+    // ── only sla_status is written ──
+
+    @Nested
+    class SlaStatusOnlyWrite {
+
+        @Test
+        void aVerdictWritesSlaStatusAlone_notTheStepAsItWasRead() {
+            // The step must never be flushed as it was read, which would write Matcher's columns too:
+            // it is made read-only before its status is set, and only sla_status is written.
+            StepInstance step = step(StepStatus.NOT_STARTED, null, "must", null);
+            StepSlaStateTransition transition = transitionFor(step, SlaTransitionType.DUE_DATE_REACHED, now.minusMinutes(1));
+            fetch(transition);
+            List<SlaStatus> statusWhenMadeReadOnly = new ArrayList<>();
+            doAnswer(call -> {
+                statusWhenMadeReadOnly.add(((StepInstance) call.getArgument(0)).getSlaStatus());
+                return null;
+            }).when(session).setReadOnly(step, true);
+
+            applier.fetchAndApply(new ArrayList<>(), new ArrayList<>());
+
+            assertEquals(Collections.singletonList(null), statusWhenMadeReadOnly);
+            assertEquals(SlaStatus.OVERDUE, step.getSlaStatus());
+            verify(stepSlaStatusWriter).write(Set.of(step));
+        }
+
+        @Test
+        void aStepJudgedTwiceInOneBatchIsWrittenOnce_withItsLastStatus() {
+            StepInstance step = step(StepStatus.NOT_STARTED, null, "must", null);
+            StepSlaStateTransition dueTransition = transitionFor(step, SlaTransitionType.DUE_DATE_REACHED, now.minusHours(2));
+            StepSlaStateTransition missedTransition = transitionFor(step, SlaTransitionType.MISSED_DATE_REACHED, now.minusMinutes(1));
+            when(transitionRepository.fetchTransitions(any(), any())).thenReturn(List.of(dueTransition, missedTransition));
+
+            applier.fetchAndApply(new ArrayList<>(), new ArrayList<>());
+
+            verify(stepSlaStatusWriter).write(Set.of(step));
+            assertEquals(SlaStatus.MISSED, step.getSlaStatus());
+        }
+
+        @Test
+        void aBatchThatJudgesNothingWritesNothing() {
+            StepInstance step = step(StepStatus.COMPLETED, null, "must", now.minusHours(3));
+            StepSlaStateTransition transition = transitionFor(step, SlaTransitionType.DUE_DATE_REACHED, now.minusHours(1));
+            fetch(transition);
+
+            applier.fetchAndApply(new ArrayList<>(), new ArrayList<>());
+
+            verify(stepSlaStatusWriter, never()).write(any());
+            verify(session, never()).setReadOnly(any(), anyBoolean());
         }
     }
 
@@ -473,7 +531,7 @@ class SlaTransitionApplierTest {
             applier.fetchAndApply(new ArrayList<>(), new ArrayList<>());
 
             assertEquals(SlaStatus.MISSED, step.getSlaStatus());
-            verify(stepInstanceRepository, never()).save(any());
+            verify(stepSlaStatusWriter, never()).write(any());
             assertTrue(transition.isProcessed());
         }
 
@@ -488,7 +546,7 @@ class SlaTransitionApplierTest {
             applier.fetchAndApply(new ArrayList<>(), new ArrayList<>());
 
             assertEquals(SlaStatus.OVERDUE, step.getSlaStatus());
-            verify(stepInstanceRepository, never()).save(any());
+            verify(stepSlaStatusWriter, never()).write(any());
         }
 
         @Test
@@ -563,8 +621,6 @@ class SlaTransitionApplierTest {
             int fetchedCount = applier.fetchAndApply(new ArrayList<>(), new ArrayList<>());
 
             assertEquals(2, fetchedCount);
-            verify(stepInstanceRepository, never()).findAllById(anyIterable());
-            verify(stepInstanceRepository, never()).findById(any());
             assertEquals(SlaStatus.MISSED, step.getSlaStatus());
             // Both of the batch's deviations go to the recorder in one call, in the order they were found.
             assertDeviationsRecorded(
@@ -588,7 +644,6 @@ class SlaTransitionApplierTest {
             int fetchedCount = applier.fetchAndApply(new ArrayList<>(), new ArrayList<>());
 
             assertEquals(3, fetchedCount);
-            verify(stepInstanceRepository, never()).findAllById(anyIterable());
             assertEquals(SlaStatus.MET, step.getSlaStatus());
             assertDeviationsRecorded();
             // One write, not three: the deadlines had nothing left to say about a settled step.

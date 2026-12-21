@@ -61,6 +61,11 @@ dependencies {
 
     // Lets ApplicationContextTest start the whole context without a live PostgreSQL.
     testRuntimeOnly 'com.h2database:h2'
+
+    // StepLockPostgresTest: the fetch's row and step locks, which only PostgreSQL reproduces. Needs Docker.
+    testImplementation 'org.springframework.boot:spring-boot-testcontainers'
+    testImplementation 'org.testcontainers:testcontainers-postgresql'
+    testImplementation 'org.testcontainers:testcontainers-junit-jupiter'
 }
 
 tasks.named('test') {
